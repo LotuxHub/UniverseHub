@@ -1,1 +1,1 @@
-{ "Status": "Working", "StatusScript": "Stealth Mode — Auto Parry por clique simulado (VirtualInputManager), sem remote forjado, sem token falso e sem hooks." }
+{ "Status": "Working", "StatusScript": "Stealth Mode — Auto Parry via Remotes.ParryButtonPress:Fire() (sem args, igual ao jogo) ou clique simulado. Sem token falso e sem hooks." }

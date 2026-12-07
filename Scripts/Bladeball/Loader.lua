@@ -181,6 +181,7 @@ local System = {
         __is_mobile = IS_MOBILE,
         __last_parry_time = 0,
         __miss_chance = 8,
+        __parry_method = "Remote",
     },
     __config = {
         __curve_names = {'Camera','Random','Accelerated','Backwards','Slow','High','Normal','Speed','Down','Left','Right'},
@@ -279,6 +280,16 @@ function System.curve.get_cframe()
     return fns[System.__properties.__curve_mode]() or cam.CFrame
 end
 
+-- Remote oficial de parry do jogo (confirmado na lista de remotes: Remotes.ParryButtonPress).
+-- O jogo chama :Fire() SEM argumentos. Nada de token/args inventados.
+local function getParryRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then return nil end
+    local r = remotes:FindFirstChild("ParryButtonPress")
+    if r and r:IsA("RemoteEvent") then return r end
+    return nil
+end
+
 -- Parry "legítimo": injeta um clique de mouse real via VirtualInputManager.
 -- O próprio jogo processa o input e envia o parry com os dados corretos (token, curva, etc.),
 -- então o servidor vê um clique normal — não um remote forjado.
@@ -317,7 +328,12 @@ function System.parry.execute()
     task.spawn(function()
         -- Pequeno atraso de reação humano, sem estourar a janela de parry
         task.wait(math.random(20, 70) / 1000)
-        simulateParryClick()
+        if System.__properties.__parry_method == "Click" then
+            simulateParryClick()
+        else
+            local r = getParryRemote()
+            if r then pcall(function() r:Fire() end) end
+        end
     end)
 
     System.__properties.__parries += 1
@@ -1038,7 +1054,7 @@ HomeTab:AddSlider({Title = "Chance de errar parry (%)", Min = 0, Max = 30, Defau
     Callback = function(v) System.__properties.__miss_chance = v end})
 HomeTab:AddParagraph({
     Title = "Aviso de Segurança",
-    Text = "Parry por clique simulado (VirtualInputManager): o jogo processa o input como se fosse seu.\nSem remote forjado, sem token falso e sem require de módulos do jogo.\nAinda assim, nenhum script é 100% indetectável — prefira conta secundária."
+    Text = "Parry via Remotes.ParryButtonPress:Fire() (sem argumentos, igual ao jogo) ou clique simulado.\nSem token falso, sem argumentos inventados e sem require de módulos do jogo.\nNenhum script é 100% indetectável — prefira conta secundária."
 })
 
 local MainTab = windows:MakeTab({Title = "Main", Icon = "sword"})
@@ -1054,7 +1070,11 @@ MainTab:AddToggle({Title = "Auto Parry", Description = "Parry automático da bol
             if getgenv().AutoParryNotify then notify("Auto Parry", "Disabled", 2, "Error") end
         end
     end})
-MainTab:AddParagraph({Title = "Parry Mode", Text = "Clique simulado (VirtualInputManager). O remote antigo foi removido por ser detectável."})
+MainTab:AddDropdown({Title = "Parry Method", Options = {"Remote (ParryButtonPress)", "Click (VirtualInputManager)"}, Default = "Remote (ParryButtonPress)", Flag = "ParryMethod",
+    Callback = function(v)
+        local val = (typeof(v) == "table" and v[1]) or v
+        System.__properties.__parry_method = (val == "Click (VirtualInputManager)") and "Click" or "Remote"
+    end})
 MainTab:AddDropdown({Title = "Mode Curve", Options = System.__config.__curve_names, Default = "Camera", Flag = "ModeCurve",
     Callback = function(v)
         local val = (typeof(v) == "table" and v[1]) or v
