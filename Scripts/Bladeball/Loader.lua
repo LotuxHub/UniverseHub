@@ -67,8 +67,9 @@ end
 local function fireRemoteSafe(remote, ...)
     if not remote then return false end
     if not canFireRemote() then return false end
+    local args = table.pack(...)
     local ok = pcall(function()
-        remote:FireServer(...)
+        remote:FireServer(table.unpack(args, 1, args.n))
     end)
     if ok then
         AntiDetect.RemoteCount += 1
@@ -80,8 +81,9 @@ end
 local function invokeRemoteSafe(remote, ...)
     if not remote then return nil end
     if not canFireRemote() then return nil end
+    local args = table.pack(...)
     local ok, res = pcall(function()
-        return remote:InvokeServer(...)
+        return remote:InvokeServer(table.unpack(args, 1, args.n))
     end)
     if ok then
         AntiDetect.RemoteCount += 1
@@ -100,6 +102,7 @@ local _PARRY_PATCH = {
     tokenFn = nil, tokenReady = false,
     keyTable = nil, transformFn = nil, parryHash = nil,
     parryRemote = nil, capturedArgs = nil,
+    parryFn = nil,
     ready = false, method = nil,
     _lastFire = 0,
 }
@@ -112,7 +115,7 @@ local function _jitter_float(base, range)
     return base + (math.random() * range * 2 - range)
 end
 
--- Tentativa segura de capturar parry remote (sem getgc/debug.getupvalues)
+-- Captura o módulo PRY e usa a função de parry do próprio jogo (sem hooks de metatable)
 task.spawn(function()
     pcall(function()
         local Controllers = ReplicatedStorage:FindFirstChild("Controllers", true)
@@ -123,8 +126,25 @@ task.spawn(function()
         end
         if not SC then return end
         local PRY = SC:FindFirstChild("PRY", true)
-        if not PRY then return end
-        _PARRY_PATCH.method = "safe_ref"
+        if not PRY or not PRY:IsA("ModuleScript") then return end
+        local ok, PF = pcall(require, PRY)
+        if ok and type(PF) == "function" then
+            _PARRY_PATCH.parryFn = PF
+            _PARRY_PATCH.method = "module"
+            _PARRY_PATCH.ready = true
+        elseif ok and type(PF) == "table" then
+            for k, v in pairs(PF) do
+                if type(v) == "function" then
+                    local kn = tostring(k):lower()
+                    if kn:find("parry") or kn:find("swing") or kn:find("activate") or kn:find("fire") then
+                        _PARRY_PATCH.parryFn = function(...) return v(PF, ...) end
+                        _PARRY_PATCH.method = "module_method"
+                        _PARRY_PATCH.ready = true
+                        break
+                    end
+                end
+            end
+        end
     end)
 end)
 
@@ -144,8 +164,12 @@ end
 
 task.spawn(function()
     task.wait(1)
-    _PARRY_PATCH.parryRemote = findParryRemote()
-    _PARRY_PATCH.ready = _PARRY_PATCH.parryRemote ~= nil
+    if not _PARRY_PATCH.parryRemote then
+        _PARRY_PATCH.parryRemote = findParryRemote()
+    end
+    if _PARRY_PATCH.parryFn or (_PARRY_PATCH.parryRemote and _PARRY_PATCH.capturedArgs) then
+        _PARRY_PATCH.ready = true
+    end
 end)
 
 local function _tokenize_simple(uid)
@@ -162,6 +186,10 @@ local function _tokenize_simple(uid)
 end
 
 function _PARRY_PATCH.fire(curveCF, sp, ml)
+    -- Preferência: usar a função de parry do próprio jogo (MAIS SEGURO)
+    if _PARRY_PATCH.parryFn then
+        return (pcall(_PARRY_PATCH.parryFn))
+    end
     if not _PARRY_PATCH.ready or not _PARRY_PATCH.parryRemote then return false end
     local now = tick()
     local minGap = math.random(35, 75) / 1000
@@ -182,7 +210,7 @@ function _PARRY_PATCH.fire(curveCF, sp, ml)
     end
 
     -- Fallback: dispara com argumentos originais (rate limited)
-    local ok = fireRemoteSafe(_PARRY_PATCH.parryRemote, unpack(args))
+    local ok = fireRemoteSafe(_PARRY_PATCH.parryRemote, table.unpack(args, 1, #args))
     return ok
 end
 
@@ -750,6 +778,9 @@ getgenv().AutoPlayJumpPercentage       = getgenv().AutoPlayJumpPercentage       
 
 update_divisor()
 
+-- forward declaration: AimbotState é definido mais abaixo, mas o FOV Circle já o referencia
+local AimbotState
+
 -- ============================================
 -- FOV CIRCLE
 -- ============================================
@@ -784,7 +815,7 @@ end
 -- ============================================
 -- AIMBOT (Nearest + Silent SEM hookmetamethod)
 -- ============================================
-local AimbotState = {
+AimbotState = {
     enabled = false,
     mode = "Nearest",
     targetPart = "Head",
