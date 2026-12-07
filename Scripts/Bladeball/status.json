@@ -1,1 +1,1 @@
-{ "Status": "Working", "StatusScript": "Stealth Mode — Sem hooks perigosos, com rate limiting e delays aleatórios para evitar detecção." }
+{ "Status": "Working", "StatusScript": "Stealth Mode — Auto Parry por clique simulado (VirtualInputManager), sem remote forjado, sem token falso e sem hooks." }

@@ -115,62 +115,9 @@ local function _jitter_float(base, range)
     return base + (math.random() * range * 2 - range)
 end
 
--- Captura o módulo PRY e usa a função de parry do próprio jogo (sem hooks de metatable)
-task.spawn(function()
-    pcall(function()
-        local Controllers = ReplicatedStorage:FindFirstChild("Controllers", true)
-        if not Controllers then return end
-        local SC
-        for _, c in ipairs(Controllers:GetChildren()) do
-            if c.Name:sub(1, 16) == "SwordsController" then SC = c; break end
-        end
-        if not SC then return end
-        local PRY = SC:FindFirstChild("PRY", true)
-        if not PRY or not PRY:IsA("ModuleScript") then return end
-        local ok, PF = pcall(require, PRY)
-        if ok and type(PF) == "function" then
-            _PARRY_PATCH.parryFn = PF
-            _PARRY_PATCH.method = "module"
-            _PARRY_PATCH.ready = true
-        elseif ok and type(PF) == "table" then
-            for k, v in pairs(PF) do
-                if type(v) == "function" then
-                    local kn = tostring(k):lower()
-                    if kn:find("parry") or kn:find("swing") or kn:find("activate") or kn:find("fire") then
-                        _PARRY_PATCH.parryFn = function(...) return v(PF, ...) end
-                        _PARRY_PATCH.method = "module_method"
-                        _PARRY_PATCH.ready = true
-                        break
-                    end
-                end
-            end
-        end
-    end)
-end)
-
--- Buscar remoto de parry por nome seguro
-local function findParryRemote()
-    for _, r in ipairs(ReplicatedStorage:GetDescendants()) do
-        if (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
-            local name = r.Name:lower()
-            local full = r:GetFullName():lower()
-            if name:find("parry") or name:find("sword") or full:find("parry") or full:find("sword") then
-                return r
-            end
-        end
-    end
-    return nil
-end
-
-task.spawn(function()
-    task.wait(1)
-    if not _PARRY_PATCH.parryRemote then
-        _PARRY_PATCH.parryRemote = findParryRemote()
-    end
-    if _PARRY_PATCH.parryFn or (_PARRY_PATCH.parryRemote and _PARRY_PATCH.capturedArgs) then
-        _PARRY_PATCH.ready = true
-    end
-end)
+-- Parry agora é feito por clique simulado (VirtualInputManager).
+-- Sem require de módulos do jogo, sem remote forjado e sem token falso:
+-- esses eram justamente os vetores que o anti-cheat detectava.
 
 local function _tokenize_simple(uid)
     -- Tokenização simples SEM getgc/debug.getupvalues
@@ -233,6 +180,7 @@ local System = {
         __humanizer_next_change=0.8,
         __is_mobile = IS_MOBILE,
         __last_parry_time = 0,
+        __miss_chance = 8,
     },
     __config = {
         __curve_names = {'Camera','Random','Accelerated','Backwards','Slow','High','Normal','Speed','Down','Left','Right'},
@@ -257,14 +205,14 @@ local Closest_Entity = nil
 function System.ball.get()
     local b = Workspace:FindFirstChild("Balls"); if not b then return nil end
     for _, ball in pairs(b:GetChildren()) do
-        if ball:GetAttribute("realBall") then ball.CanCollide = false; return ball end
+        if ball:GetAttribute("realBall") then return ball end
     end
 end
 
 function System.ball.get_all()
     local t = {}; local b = Workspace:FindFirstChild("Balls"); if not b then return t end
     for _, ball in pairs(b:GetChildren()) do
-        if ball:GetAttribute("realBall") then ball.CanCollide = false; table.insert(t, ball) end
+        if ball:GetAttribute("realBall") then table.insert(t, ball) end
     end
     return t
 end
@@ -331,30 +279,47 @@ function System.curve.get_cframe()
     return fns[System.__properties.__curve_mode]() or cam.CFrame
 end
 
+-- Parry "legítimo": injeta um clique de mouse real via VirtualInputManager.
+-- O próprio jogo processa o input e envia o parry com os dados corretos (token, curva, etc.),
+-- então o servidor vê um clique normal — não um remote forjado.
+local function simulateParryClick()
+    local ok = pcall(function()
+        local VIM = game:GetService("VirtualInputManager")
+        VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+        task.wait(math.random(45, 95) / 1000)
+        VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+    end)
+    if ok then return true end
+
+    -- Fallbacks para executores que não expõem VirtualInputManager
+    if type(mouse1click) == "function" then
+        return (pcall(mouse1click))
+    end
+    local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        return (pcall(function() tool:Activate() end))
+    end
+    return false
+end
+
 function System.parry.execute()
     if System.__properties.__parries > 10000 or not LocalPlayer.Character then return end
-    if not _PARRY_PATCH.ready then return end
     local now = tick()
-    local minInterval = math.random(30, 80) / 1000
+    local minInterval = math.random(80, 160) / 1000
     if (now - System.__properties.__last_parry_time) < minInterval then return end
     System.__properties.__last_parry_time = now
-    local cam = workspace.CurrentCamera
-    local ok, mouse = pcall(function() return UIS:GetMouseLocation() end); if not ok then return end
-    local sp = {}
-    if Alive then
-        for _, e in pairs(Alive:GetChildren()) do
-            if e.PrimaryPart then
-                local ok2, p = pcall(function() return cam:WorldToScreenPoint(e.PrimaryPart.Position) end)
-                if ok2 then sp[e.Name] = p end
-            end
-        end
+
+    -- Humanizer: chance de "errar" o clique (não parryar), como um humano faria
+    if math.random(1, 100) <= (System.__properties.__miss_chance or 8) then
+        return
     end
-    local cf = System.curve.get_cframe()
-    local ml = IS_MOBILE and {cam.ViewportSize.X/2, cam.ViewportSize.Y/2} or {mouse.X, mouse.Y}
+
     task.spawn(function()
-        safeDelay()
-        _PARRY_PATCH.fire(cf, sp, ml)
+        -- Pequeno atraso de reação humano, sem estourar a janela de parry
+        task.wait(math.random(20, 70) / 1000)
+        simulateParryClick()
     end)
+
     System.__properties.__parries += 1
     task.delay(0.5, function()
         if System.__properties.__parries > 0 then System.__properties.__parries -= 1 end
@@ -362,11 +327,7 @@ function System.parry.execute()
 end
 
 function System.parry.keypress()
-    -- Sem hook perigoso: apenas incrementa contador
-    System.__properties.__parries += 1
-    task.delay(0.5, function()
-        if System.__properties.__parries > 0 then System.__properties.__parries -= 1 end
-    end)
+    System.parry.execute()
 end
 
 function System.parry.execute_action() System.parry.execute() end
@@ -539,12 +500,16 @@ function System.autoparry.start()
             local ping = Stats.Network.ServerStatsItem["Data Ping"]:GetValue() / 10
             local pt = math.clamp(ping / 10, 5, 17)
             local sp = v.Magnitude
+            -- NÃO parryar bola parada (spawn) nem bola se afastando.
+            -- Era isso que fazia o anti-cheat expulsar no início da partida.
+            if sp < 8 then continue end
+            local toMe = LocalPlayer.Character.PrimaryPart.Position - ball.Position
+            if toMe.Magnitude > 0.1 and v.Unit:Dot(toMe.Unit) < -0.2 then continue end
             local cp = math.min(math.max(sp - 9.5, 0), 650)
             local sd = (2.4 + cp * 0.002) * System.__properties.__divisor_multiplier
             local pa = pt + math.max(sp / sd, 9.5)
             local curved = System.detection.is_curved()
             if ball:FindFirstChild("AeroDynamicSlashVFX") then
-                ball.AeroDynamicSlashVFX:Destroy()
                 System.__properties.__tornado_time = tick()
             end
             if Runtime:FindFirstChild("Tornado") then
@@ -559,11 +524,7 @@ function System.autoparry.start()
             if System.__config.__detections.__timehole and System.__properties.__timehole_active then continue end
             if System.__config.__detections.__slashesoffury and System.__properties.__slashesoffury_active then continue end
             if bt == LocalPlayer.Name and dist <= pa then
-                if getgenv().AutoParryMode == "Keypress" then
-                    System.parry.keypress()
-                else
-                    System.parry.execute_action()
-                end
+                System.parry.execute_action()
                 System.__properties.__parried = true
             end
             local t = tick()
@@ -727,7 +688,7 @@ getgenv().updateSword = sword_update
 -- ============================================
 -- GEN VARS
 -- ============================================
-getgenv().AutoParryMode            = getgenv().AutoParryMode            or "Remote"
+getgenv().AutoParryMode            = getgenv().AutoParryMode            or "Keypress"
 getgenv().AutoParryNotify          = getgenv().AutoParryNotify          or false
 getgenv().CooldownProtection       = getgenv().CooldownProtection       or false
 getgenv().AutoAbility              = getgenv().AutoAbility              or false
@@ -1073,16 +1034,11 @@ HomeTab:AddSection("Welcome To Universe Hub | Blade Ball")
 HomeTab:AddSection("Discord Server")
 HomeTab:AddDiscordInvite({Title = "Universe Hub", Desc = "Join our Discord community!", Logo = IMG, Invite = "https://discord.gg/HkB97N772p"})
 HomeTab:AddSection("Anti-Detect")
-HomeTab:AddToggle({Title = "Modo Stealth (Anti-Detect)", Default = true, Flag = "bb_stealth",
-    Callback = function(state)
-        AntiDetect.Enabled = state
-        notify("Stealth", state and "ON" or "OFF", 2, state and "Success" or "Info")
-    end})
-HomeTab:AddSlider({Title = "Limite de Remotos/s", Min = 5, Max = 60, Default = 12, Flag = "bb_rate_limit",
-    Callback = function(v) AntiDetect.RemoteRateLimit = v end})
+HomeTab:AddSlider({Title = "Chance de errar parry (%)", Min = 0, Max = 30, Default = 8, Flag = "bb_miss_chance",
+    Callback = function(v) System.__properties.__miss_chance = v end})
 HomeTab:AddParagraph({
     Title = "Aviso de Segurança",
-    Text = "Hooks perigosos (hookmetamethod, getrawmetatable, getgc, debug.getupvalues) foram REMOVIDOS.\nO script agora usa rate limiting e delays aleatórios para reduzir detecção.\nUse por sua conta e risco — prefira contas secundárias."
+    Text = "Parry por clique simulado (VirtualInputManager): o jogo processa o input como se fosse seu.\nSem remote forjado, sem token falso e sem require de módulos do jogo.\nAinda assim, nenhum script é 100% indetectável — prefira conta secundária."
 })
 
 local MainTab = windows:MakeTab({Title = "Main", Icon = "sword"})
@@ -1098,8 +1054,7 @@ MainTab:AddToggle({Title = "Auto Parry", Description = "Parry automático da bol
             if getgenv().AutoParryNotify then notify("Auto Parry", "Disabled", 2, "Error") end
         end
     end})
-MainTab:AddDropdown({Title = "Parry Mode", Options = {"Remote", "Keypress"}, Default = "Remote", Flag = "ParryMode",
-    Callback = function(v) getgenv().AutoParryMode = (typeof(v) == "table" and v[1]) or v end})
+MainTab:AddParagraph({Title = "Parry Mode", Text = "Clique simulado (VirtualInputManager). O remote antigo foi removido por ser detectável."})
 MainTab:AddDropdown({Title = "Mode Curve", Options = System.__config.__curve_names, Default = "Camera", Flag = "ModeCurve",
     Callback = function(v)
         local val = (typeof(v) == "table" and v[1]) or v
